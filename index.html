@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>OCR Service</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { font-family: system-ui, sans-serif; padding: 20px; background: #1a1a2e; color: #eee; min-height: 100vh; }
+        
+        .container { max-width: 800px; margin: 0 auto; }
+        
+        h1 { margin-bottom: 20px; color: #00d9ff; }
+        h2 { margin: 20px 0 10px; color: #00d9ff; }
+        
+        .form-group { margin-bottom: 15px; }
+        label { display: block; margin-bottom: 5px; color: #aaa; }
+        input[type="text"] { width: 100%; padding: 10px; border: 1px solid #333; border-radius: 4px; background: #16213e; color: #fff; font-size: 16px; }
+        
+        button { padding: 12px 24px; border: none; border-radius: 4px; cursor: pointer; font-size: 16px; margin-right: 10px; margin-bottom: 10px; }
+        button:disabled { opacity: 0.5; cursor: not-allowed; }
+        
+        .btn-primary { background: #00d9ff; color: #000; }
+        .btn-primary:hover:not(:disabled) { background: #00b8d9; }
+        .btn-success { background: #00ff88; color: #000; }
+        .btn-success:hover:not(:disabled) { background: #00cc6a; }
+        .btn-danger { background: #ff4757; color: #fff; }
+        .btn-danger:hover:not(:disabled) { background: #cc3645; }
+        .btn-secondary { background: #666; color: #fff; }
+        .btn-secondary:hover:not(:disabled) { background: #555; }
+        
+        .project-item { background: #16213e; padding: 15px; border-radius: 8px; margin-bottom: 10px; }
+        .project-item h3 { margin-bottom: 5px; }
+        .project-item p { color: #888; font-size: 14px; margin-bottom: 10px; }
+        .project-item .stats { font-size: 13px; color: #00ff88; }
+        
+        .processing-container { display: none; position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background: #1a1a2e; z-index: 1000; }
+        .processing-container.active { display: flex; flex-direction: column; align-items: center; justify-content: center; }
+        
+        .image-container { position: relative; width: fit-content; height: fit-content; max-width: 90vw; max-height: 70vh; }
+        .image-container img { max-width: 90vw; max-height: 70vh; object-fit: contain; display: block; }
+        .image-container canvas { position: absolute; top: 0; left: 0; max-width: 100%; max-height: 100%; }
+        
+        .status-bar { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: #16213e; padding: 15px 30px; border-radius: 8px; text-align: center; }
+        .status-bar .counter { font-size: 24px; color: #00d9ff; margin-bottom: 5px; }
+        .status-bar .filename { font-size: 14px; color: #888; }
+        
+        .stop-btn { position: fixed; top: 20px; right: 20px; padding: 15px 30px; font-size: 18px; background: #ff4757; }
+        
+        .hidden { display: none !important; }
+        
+        .log { background: #16213e; padding: 10px; border-radius: 4px; max-height: 200px; overflow-y: auto; font-family: monospace; font-size: 12px; margin-top: 20px; }
+        .log-entry { padding: 2px 0; border-bottom: 1px solid #333; }
+        .log-entry.error { color: #ff4757; }
+        .log-entry.success { color: #00ff88; }
+        .log-entry.info { color: #00d9ff; }
+    </style>
+</head>
+<body>
+    <div class="container" id="mainView">
+        <h1>OCR Service</h1>
+        
+        <h2>Create Project</h2>
+        <form id="projectForm">
+            <div class="form-group">
+                <label for="projectName">Project Name</label>
+                <input type="text" id="projectName" required>
+            </div>
+            <div class="form-group">
+                <label for="imageDirectory">Image Directory (absolute path)</label>
+                <input type="text" id="imageDirectory" placeholder="/path/to/images" required>
+            </div>
+            <button type="submit" class="btn-primary">Create Project</button>
+        </form>
+        
+        <h2>Projects</h2>
+        <div id="projectList"></div>
+        <button id="refreshBtn" class="btn-secondary">Refresh</button>
+        
+        <div class="log" id="log"></div>
+    </div>
+    
+    <div class="processing-container" id="processingView">
+        <button id="stopBtn" class="btn-danger stop-btn">Stop</button>
+        
+        <div class="image-container">
+            <img id="processImage" src="" alt="Processing">
+            <canvas id="detectionCanvas"></canvas>
+        </div>
+        
+        <div class="status-bar">
+            <div class="counter" id="processCounter">0 / 0</div>
+            <div class="filename" id="processFilename">Loading...</div>
+        </div>
+    </div>
+
+    <script>
+        const API_BASE = 'api';
+        let currentProject = null;
+        let wakeLock = null;
+        let isProcessing = false;
+        let totalProcessed = 0;
+        let totalImages = 0;
+        let textDetector = null;
+
+        function log(message, type = 'info') {
+            const logEl = document.getElementById('log');
+            const entry = document.createElement('div');
+            entry.className = 'log-entry ' + type;
+            entry.textContent = '[' + new Date().toLocaleTimeString() + '] ' + message;
+            logEl.appendChild(entry);
+            logEl.scrollTop = logEl.scrollHeight;
+        }
+
+        async function apiCall(file, params = {}, method = 'GET') {
+            const url = new URL(API_BASE + '/' + file, window.location.href);
+            Object.keys(params).forEach(key => url.searchParams.append(key, params[key]));
+            
+            const options = { method };
+            if (method === 'POST') {
+                options.body = JSON.stringify(params);
+                options.headers = { 'Content-Type': 'application/json' };
+            }
+            
+            const response = await fetch(url, options);
+            const data = await response.json();
+            
+            if (data.error) {
+                throw new Error(data.error);
+            }
+            
+            return data;
+        }
+
+        async function loadProjects() {
+            try {
+                const data = await apiCall('project.php', { action: 'list' });
+                renderProjects(data.projects);
+            } catch (err) {
+                log('Failed to load projects: ' + err.message, 'error');
+            }
+        }
+
+        function renderProjects(projects) {
+            const list = document.getElementById('projectList');
+            list.innerHTML = '';
+            
+            if (projects.length === 0) {
+                list.innerHTML = '<p style="color:#888">No projects yet</p>';
+                return;
+            }
+            
+            projects.forEach(p => {
+                const div = document.createElement('div');
+                div.className = 'project-item';
+                div.innerHTML = 
+                    '<h3>' + escapeHtml(p.name) + '</h3>' +
+                    '<p>' + escapeHtml(p.image_directory) + '</p>' +
+                    '<div class="stats">' + p.processed_images + ' / ' + p.total_images + ' processed</div>' +
+                    '<button class="btn-secondary" onclick="scanProject(' + p.id + ')">Scan</button>' +
+                    '<button class="btn-success" onclick="startProcessing(' + p.id + ', ' + p.total_images + ')" ' + (p.processed_images >= p.total_images ? 'disabled' : '') + '>Start</button>';
+                list.appendChild(div);
+            });
+        }
+
+        function escapeHtml(text) {
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }
+
+        document.getElementById('projectForm').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            
+            const name = document.getElementById('projectName').value;
+            const imageDirectory = document.getElementById('imageDirectory').value;
+            
+            try {
+                const formData = new FormData();
+                formData.append('name', name);
+                formData.append('image_directory', imageDirectory);
+                
+                const response = await fetch(API_BASE + '/project.php?action=create', {
+                    method: 'POST',
+                    body: formData
+                });
+                const data = await response.json();
+                
+                if (data.error) throw new Error(data.error);
+                
+                log('Project created: ' + name, 'success');
+                document.getElementById('projectForm').reset();
+                loadProjects();
+            } catch (err) {
+                log('Failed to create project: ' + err.message, 'error');
+            }
+        });
+
+        async function scanProject(projectId) {
+            try {
+                log('Scanning directory...', 'info');
+                const data = await apiCall('project.php', { action: 'scan', project_id: projectId });
+                log('Scan complete: ' + data.inserted + ' new images, ' + data.skipped + ' existing', 'success');
+                loadProjects();
+            } catch (err) {
+                log('Scan failed: ' + err.message, 'error');
+            }
+        }
+
+        async function requestWakeLock() {
+            try {
+                if ('wakeLock' in navigator) {
+                    wakeLock = await navigator.wakeLock.request('screen');
+                    log('Wake lock acquired', 'info');
+                }
+            } catch (err) {
+                log('Wake lock failed: ' + err.message, 'error');
+            }
+        }
+
+        async function releaseWakeLock() {
+            if (wakeLock) {
+                await wakeLock.release();
+                wakeLock = null;
+                log('Wake lock released', 'info');
+            }
+        }
+
+        async function enterFullscreen() {
+            try {
+                await document.documentElement.requestFullscreen();
+            } catch (err) {
+                log('Fullscreen failed: ' + err.message, 'error');
+            }
+        }
+
+        function exitFullscreen() {
+            if (document.fullscreenElement) {
+                document.exitFullscreen();
+            }
+        }
+
+        async function initTextDetector() {
+            if ('TextDetector' in window) {
+                textDetector = new TextDetector();
+                return true;
+            }
+            log('TextDetector API not available in this browser', 'error');
+            return false;
+        }
+
+        async function startProcessing(projectId, total) {
+            const available = await initTextDetector();
+            if (!available) {
+                alert('TextDetector API is not available. Please use Chrome or Edge.');
+                return;
+            }
+            
+            currentProject = projectId;
+            totalImages = total;
+            totalProcessed = 0;
+            isProcessing = true;
+            
+            document.getElementById('mainView').classList.add('hidden');
+            document.getElementById('processingView').classList.add('active');
+            
+            await enterFullscreen();
+            await requestWakeLock();
+            
+            processNextImage();
+        }
+
+        async function processNextImage() {
+            if (!isProcessing) return;
+            
+            try {
+                const data = await apiCall('image.php', { action: 'get_next', project_id: currentProject });
+                
+                if (!data.image) {
+                    log('All images processed!', 'success');
+                    stopProcessing();
+                    return;
+                }
+                
+                const img = document.getElementById('processImage');
+                img.onload = async () => {
+                    await detectAndSave(data.image.id, img);
+                    totalProcessed++;
+                    updateStatus(data.image.filename);
+                    
+                    if (isProcessing) {
+                        setTimeout(processNextImage, 100);
+                    }
+                };
+                img.src = data.image.data;
+                
+            } catch (err) {
+                log('Error: ' + err.message, 'error');
+                stopProcessing();
+            }
+        }
+
+        async function detectAndSave(imageId, img) {
+            try {
+                const canvas = document.getElementById('detectionCanvas');
+                const ctx = canvas.getContext('2d');
+                
+                canvas.width = img.naturalWidth;
+                canvas.height = img.naturalHeight;
+                ctx.drawImage(img, 0, 0);
+                
+                const detections = await textDetector.detect(canvas);
+                
+                ctx.strokeStyle = '#00ff88';
+                ctx.lineWidth = 3;
+                
+                const detectionData = [];
+                
+                for (const det of detections) {
+                    const box = det.boundingBox;
+                    ctx.strokeRect(box.x, box.y, box.width, box.height);
+                    
+                    detectionData.push({
+                        x: box.x,
+                        y: box.y,
+                        width: box.width,
+                        height: box.height,
+                        text: det.rawValue || null
+                    });
+                }
+                
+                if (detectionData.length > 0) {
+                    await apiCall('image.php', { action: 'save_detections', image_id: imageId, detections: detectionData }, 'POST');
+                }
+                
+                await apiCall('image.php', { 
+                    action: 'mark_processed', 
+                    image_id: imageId, 
+                    detections_json: detectionData 
+                }, 'POST');
+                
+                log('Processed: ' + detections.length + ' detections', 'success');
+                
+            } catch (err) {
+                log('Detection error: ' + err.message, 'error');
+            }
+        }
+
+        function updateStatus(filename) {
+            document.getElementById('processCounter').textContent = totalProcessed + ' / ' + totalImages;
+            document.getElementById('processFilename').textContent = filename;
+        }
+
+        async function stopProcessing() {
+            isProcessing = false;
+            
+            await releaseWakeLock();
+            exitFullscreen();
+            
+            document.getElementById('processingView').classList.remove('active');
+            document.getElementById('mainView').classList.remove('hidden');
+            
+            loadProjects();
+        }
+
+        document.getElementById('stopBtn').addEventListener('click', stopProcessing);
+        document.getElementById('refreshBtn').addEventListener('click', loadProjects);
+
+        loadProjects();
+    </script>
+</body>
+</html>
